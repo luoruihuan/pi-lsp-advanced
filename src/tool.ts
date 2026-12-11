@@ -30,7 +30,7 @@ import {
 import type { LspRuntime, LocatedClient } from "./runtime";
 import { OPERATIONS, paramsSchema, textContent, type LspOperation, type LspParams } from "./schema";
 import { canonicalPath, findRepositoryRoot } from "./paths";
-import { displayPath, findOutOfBoundsPaths } from "./safety";
+import { canonicalPathSync, displayPath, findOutOfBoundsPaths } from "./safety";
 
 const platformCause = (error: PlatformError): unknown => error.reason.cause ?? error;
 
@@ -448,7 +448,7 @@ const runAcrossClients = <T>(
 	);
 
 const absolutePath = (cwd: string, filePath: string): string =>
-	resolve(cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath);
+	canonicalPathSync(resolve(cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath));
 
 interface LspPosition {
 	line: number;

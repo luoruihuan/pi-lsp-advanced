@@ -93,6 +93,12 @@ Optional file at `~/.pi/agent/lsp.json`:
 - Workspace edits are applied only after resolving each target with `realpath` and checking it is inside the session cwd or the Git root. Otherwise the whole operation fails before any write.
 - Only `file://` text edits are supported; file create/rename/delete resource operations are rejected.
 
+## Known limitations
+
+- **Cold-start navigation can be shallow for cross-file symbols.** Right after a language server starts, TypeScript's server may resolve a definition to the import statement until its project finishes loading. Reading or editing the target file first (Pi does this automatically for files the agent touched) avoids it.
+- Only `file://` text edits are applied; file create/rename/delete operations are rejected.
+- Servers must be installed separately; this extension never downloads them.
+
 ## Development
 
 ```bash

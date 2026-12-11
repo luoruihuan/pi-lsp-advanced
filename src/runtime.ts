@@ -7,6 +7,7 @@ import { Deferred, Effect, FileSystem } from "effect";
 import { LspClient } from "./client";
 import { LspRuntimeError, lspErrorReason, lspRuntimeShuttingDown, type LspError } from "./errors";
 import { findRepositoryRoot } from "./paths";
+import { canonicalPathSync } from "./safety";
 import { LspPermissionStore } from "./permissions";
 import {
 	buildServerRegistry,
@@ -155,7 +156,7 @@ export class LspRuntime {
 		const resolvedFile =
 			file === undefined
 				? undefined
-				: resolve(this.cwd, file.startsWith("@") ? file.slice(1) : file);
+				: canonicalPathSync(resolve(this.cwd, file.startsWith("@") ? file.slice(1) : file));
 		for (const client of this.clients.values()) {
 			for (const [diagnosticFile, diagnostics] of client.diagnostics.entries()) {
 				if (resolvedFile !== undefined && diagnosticFile !== resolvedFile) continue;
@@ -225,7 +226,9 @@ export class LspRuntime {
 		const runtime = (): LspRuntime => this;
 		return Effect.gen(function* () {
 			if (runtime().shuttingDown) return yield* Effect.fail(lspRuntimeShuttingDown());
-			const file = resolve(ctx.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath);
+			const file = canonicalPathSync(
+				resolve(ctx.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath),
+			);
 			const matches = yield* runtime().matchingServersEffect(file, capability);
 			const clients: LocatedClient[] = [];
 			const unavailable: LspUnavailable[] = [];
@@ -317,7 +320,9 @@ export class LspRuntime {
 		filePath: string,
 	): Effect.Effect<void, LspError, FileSystem.FileSystem> {
 		return Effect.suspend(() => {
-			const file = resolve(this.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath);
+			const file = canonicalPathSync(
+				resolve(this.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath),
+			);
 			return Effect.forEach(
 				[...this.clients.values()],
 				(client) => {
