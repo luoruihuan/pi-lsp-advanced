@@ -1,13 +1,11 @@
 import { relative, resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
-import { StringEnum, Type, type TextContent } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatSize,
 	truncateHead,
-	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { NodeFileSystem } from "@effect/platform-node";
@@ -30,56 +28,11 @@ import {
 	type LspError,
 } from "./errors";
 import type { LspRuntime, LocatedClient } from "./runtime";
+import { OPERATIONS, paramsSchema, textContent, type LspOperation, type LspParams } from "./schema";
+import { canonicalPath, findRepositoryRoot } from "./paths";
+import { displayPath, findOutOfBoundsPaths } from "./safety";
 
 const platformCause = (error: PlatformError): unknown => error.reason.cause ?? error;
-
-const OPERATIONS: readonly [
-	"definition",
-	"references",
-	"hover",
-	"documentSymbol",
-	"workspaceSymbol",
-	"implementation",
-	"prepareCallHierarchy",
-	"incomingCalls",
-	"outgoingCalls",
-	"diagnostics",
-	"rename",
-	"codeAction",
-	"formatting",
-	"organizeImports",
-	"status",
-] = [
-	"definition",
-	"references",
-	"hover",
-	"documentSymbol",
-	"workspaceSymbol",
-	"implementation",
-	"prepareCallHierarchy",
-	"incomingCalls",
-	"outgoingCalls",
-	"diagnostics",
-	"rename",
-	"codeAction",
-	"formatting",
-	"organizeImports",
-	"status",
-];
-
-type LspOperation = (typeof OPERATIONS)[number];
-
-interface LspParams {
-	operation: LspOperation;
-	filePath?: string;
-	line?: number;
-	character?: number;
-	query?: string;
-	limit?: number;
-	newName?: string;
-	actionTitle?: string;
-	codeActionKind?: string;
-}
 
 interface NormalizedLocation {
 	file: string;
@@ -114,23 +67,6 @@ interface LspDetails {
 	truncated: boolean;
 }
 
-const paramsSchema = Type.Object({
-	operation: StringEnum(OPERATIONS),
-	filePath: Type.Optional(
-		Type.String({ description: "Path to the file. Required for file/position operations." }),
-	),
-	line: Type.Optional(Type.Number({ description: "1-based line number as shown in editors." })),
-	character: Type.Optional(
-		Type.Number({ description: "1-based UTF-16 character offset as shown in editors." }),
-	),
-	query: Type.Optional(Type.String({ description: "Workspace symbol query." })),
-	limit: Type.Optional(Type.Number({ description: "Maximum number of results to return." })),
-	newName: Type.Optional(Type.String({ description: "New symbol name for rename." })),
-	actionTitle: Type.Optional(Type.String({ description: "Exact code action title to apply." })),
-	codeActionKind: Type.Optional(Type.String({ description: "Code action kind filter." })),
-});
-
-const textContent = (text: string): TextContent => ({ type: "text", text });
 
 const failInput = (reason: string): Effect.Effect<never, LspToolInputError> =>
 	Effect.fail(LspToolInputError.make({ reason }));
@@ -647,12 +583,20 @@ const workspaceEditEntries = Effect.fn("workspaceEditEntries")(function* (
 	return entries;
 });
 
+const mutationRoots = (cwd: string) =>
+	Effect.gen(function* () {
+		const cwdRoot = yield* canonicalPath(cwd);
+		const repoRoot = yield* findRepositoryRoot(cwd);
+		return [...new Set([cwdRoot, repoRoot])];
+	});
+
 const applyWorkspaceEdit = Effect.fn("applyWorkspaceEdit")(function* (
 	operation: LspOperation,
 	cwd: string,
 	edit: unknown,
 ) {
-	const changedFiles: string[] = [];
+	const roots = yield* mutationRoots(cwd);
+	const targets: Array<{ file: string; edits: ReadonlyArray<TextEditLike> }> = [];
 	for (const [uri, edits] of yield* workspaceEditEntries(operation, edit)) {
 		const file = uriToPath(uri);
 		if (file === undefined) {
@@ -663,6 +607,25 @@ const applyWorkspaceEdit = Effect.fn("applyWorkspaceEdit")(function* (
 				}),
 			);
 		}
+		targets.push({ file: yield* canonicalPath(file), edits });
+	}
+	const outOfBounds = findOutOfBoundsPaths(
+		targets.map((target) => target.file),
+		roots,
+	);
+	if (outOfBounds.length > 0) {
+		return yield* Effect.fail(
+			LspToolInputError.make({
+				reason: `${operation} refused: ${outOfBounds
+					.map((file) => displayPath(file, cwd))
+					.join(", ")} outside the workspace (${roots
+					.map((root) => displayPath(root, cwd))
+					.join(", ")}). No files were written.`,
+			}),
+		);
+	}
+	const changedFiles: string[] = [];
+	for (const { file, edits } of targets) {
 		const fs = yield* FileSystem.FileSystem;
 		const text = yield* fs.readFileString(file, "utf8").pipe(
 			Effect.mapError((error) =>
@@ -779,22 +742,16 @@ const firstMutationClient = (
 // stateless Node layer only allocates per-run Scope resources, so a /reload orphan is GC-reclaimable.
 const nodeFileSystemRuntime = ManagedRuntime.make(NodeFileSystem.layer);
 
-export const registerLspTool = (pi: ExtensionAPI, getRuntime: () => LspRuntime | undefined) => {
-	pi.registerTool({
-		name: "lsp",
-		label: "LSP",
-		description:
-			"Interact with Language Server Protocol servers for code intelligence and approved edits: definitions, references, hover/type info, symbols, call hierarchy, diagnostics, rename, code actions, formatting, and organize imports. Lines and characters are 1-based; characters are UTF-16 offsets. Output is truncated to pi's standard limits.",
-		promptSnippet:
-			"Query language servers for semantic code navigation, symbols, hover/type info, call hierarchy, and diagnostics",
-		promptGuidelines: [
-			"Use lsp for symbol-aware navigation, definitions, references, hover/type information, document symbols, workspace symbols, call hierarchy, and diagnostics.",
-			"Prefer lsp over grep when looking for semantic relationships such as where a symbol is defined or referenced.",
-		],
-		parameters: paramsSchema,
-		async execute(_toolCallId, params: LspParams, signal, _onUpdate, ctx) {
-			return await nodeFileSystemRuntime.runPromise(
-				Effect.gen(function* () {
+export const executeLspTool = async (
+	getRuntime: () => LspRuntime | undefined,
+	_toolCallId: string,
+	params: LspParams,
+	signal: AbortSignal | undefined,
+	_onUpdate: unknown,
+	ctx: ExtensionContext,
+) => {
+	return await nodeFileSystemRuntime.runPromise(
+		Effect.gen(function* () {
 					const runtime = getRuntime();
 					if (runtime === undefined) {
 						return yield* Effect.fail(
@@ -1119,10 +1076,8 @@ export const registerLspTool = (pi: ExtensionAPI, getRuntime: () => LspRuntime |
 					};
 					return { content: [textContent(truncated.text)], details };
 				}),
-				{ signal },
+				{ signal: signal as AbortSignal },
 			);
-		},
-	});
 };
 
 const methodForOperation = (

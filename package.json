@@ -25,7 +25,9 @@
     "refactor"
   ],
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
   },
   "files": [
     "src",
@@ -40,7 +42,8 @@
     "check": "tsc --noEmit",
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "bench": "sh scripts/bench.sh",
-    "prepublishOnly": "npm run check && npm test"
+    "prepublishOnly": "npm run check && npm test",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -53,7 +56,10 @@
     "vscode-languageserver-types": "^3.18.0"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "^1.9.1",
+    "@earendil-works/pi-coding-agent": "^1.9.1",
     "@types/node": "^22.10.0",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.0"
   }
 }
