@@ -1,6 +1,6 @@
 {
   "name": "pi-lsp-advanced",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Lazy-loaded Language Server Protocol tools for Pi: definitions, references, hover, symbols, call hierarchy, diagnostics, rename, formatting, code actions and organize imports across 18+ languages.",
   "license": "MIT",
   "type": "module",
@@ -32,6 +32,7 @@
   "files": [
     "src",
     "README.md",
+    "README.en.md",
     "LICENSE",
     "NOTICE"
   ],
