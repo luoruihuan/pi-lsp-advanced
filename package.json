@@ -40,7 +40,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test": "tsx --test test/*.test.ts",
     "bench": "sh scripts/bench.sh",
     "prepublishOnly": "npm run check && npm test",
     "smoke": "tsx scripts/smoke.ts",
