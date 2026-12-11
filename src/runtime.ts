@@ -1,0 +1,489 @@
+import { extname, resolve } from "node:path";
+
+import { NodeFileSystem } from "@effect/platform-node";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Deferred, Effect, FileSystem } from "effect";
+
+import { LspClient } from "./client";
+import { LspRuntimeError, lspErrorReason, lspRuntimeShuttingDown, type LspError } from "./errors";
+import { findRepositoryRoot } from "./paths";
+import { LspPermissionStore } from "./permissions";
+import {
+	buildServerRegistry,
+	displayRoot,
+	findServerRoot,
+	matchesExtension,
+	spawnServer,
+	type LspServerDefinition,
+} from "./server";
+import { makeRuntimeState, type RuntimeState } from "./runtime-state";
+import type {
+	ClientResolution,
+	LocatedClient,
+	LspCapability,
+	LspRuntimeStatus,
+	LspUnavailable,
+} from "./runtime-types";
+import type { LspConfig, LspPermission } from "./types";
+
+export type {
+	ClientResolution,
+	LocatedClient,
+	LspCapability,
+	LspRuntimeStatus,
+	LspUnavailable,
+} from "./runtime-types";
+
+interface RuntimeOptions {
+	cwd: string;
+	config: LspConfig;
+	onStatusChange?: () => void;
+}
+
+const clientKey = (root: string, serverId: string): string => `${root}\u0000${serverId}`;
+
+const isBrokenClient = (client: LspClient): boolean => client.status.status === "broken";
+
+export class LspRuntime {
+	readonly cwd: string;
+	readonly autoAuthorize: boolean;
+
+	private readonly registry: ReadonlyMap<string, LspServerDefinition>;
+	// This instance owns mutable state. Updates are synchronous; Deferreds coordinate async spawns.
+	private readonly state = makeRuntimeState();
+	private readonly onStatusChange?: () => void;
+
+	constructor(options: RuntimeOptions) {
+		this.cwd = options.cwd;
+		this.autoAuthorize = options.config.autoAuthorize ?? false;
+		this.registry = buildServerRegistry(options.config);
+		this.onStatusChange = options.onStatusChange;
+	}
+
+	private get clients(): RuntimeState["clients"] {
+		return this.state.clients;
+	}
+
+	private get clientDefinitions(): RuntimeState["clientDefinitions"] {
+		return this.state.clientDefinitions;
+	}
+
+	private get broken(): RuntimeState["broken"] {
+		return this.state.broken;
+	}
+
+	private get spawning(): RuntimeState["spawning"] {
+		return this.state.spawning;
+	}
+
+	private get shuttingDown(): boolean {
+		return this.state.shuttingDown;
+	}
+
+	private set shuttingDown(value: boolean) {
+		this.state.shuttingDown = value;
+	}
+
+	restartProgram(serverId?: string): Effect.Effect<void, LspError> {
+		return this.runOperationEffect(this.restartEffect(serverId)).pipe(
+			Effect.provide(NodeFileSystem.layer),
+		);
+	}
+
+	shutdownProgram(): Effect.Effect<void, LspError> {
+		return this.shutdownEffect();
+	}
+
+	clientsForFileProgram(
+		filePath: string,
+		capability: LspCapability,
+		ctx: ExtensionContext,
+		options: { prompt: boolean; waitForDiagnostics?: boolean },
+	): Effect.Effect<ClientResolution, LspError> {
+		return this.runOperationEffect(
+			this.clientsForFileEffect(filePath, capability, ctx, options),
+		).pipe(Effect.provide(NodeFileSystem.layer));
+	}
+
+	touchRunningFileProgram(filePath: string): Effect.Effect<void, LspError> {
+		return this.runOperationEffect(this.touchRunningFileEffect(filePath)).pipe(
+			Effect.provide(NodeFileSystem.layer),
+		);
+	}
+
+	private runOperationEffect<A, R>(
+		effect: Effect.Effect<A, LspError, R>,
+	): Effect.Effect<A, LspError, R> {
+		return Effect.suspend((): Effect.Effect<A, LspError, R> => {
+			return this.shuttingDown ? Effect.fail(lspRuntimeShuttingDown()) : effect;
+		});
+	}
+
+	serverIds(): ReadonlyArray<string> {
+		return [...this.registry.keys()].sort();
+	}
+
+	status(): ReadonlyArray<LspRuntimeStatus> {
+		return [...this.clients.values()].map((client) => ({
+			...client.status,
+			displayRoot: displayRoot(client.root, this.cwd),
+		}));
+	}
+
+	runningClients(capability: LspCapability): ReadonlyArray<LocatedClient> {
+		const clients: LocatedClient[] = [];
+		for (const client of this.clients.values()) {
+			const key = clientKey(client.root, client.serverId);
+			const definition = this.clientDefinitions.get(key);
+			if (isBrokenClient(client)) {
+				this.broken.set(key, `${client.label} server is broken.`);
+				continue;
+			}
+			if (definition === undefined || !definition.capabilities[capability]) continue;
+			clients.push({ client, definition });
+		}
+		return clients;
+	}
+
+	diagnostics(
+		file?: string,
+	): ReadonlyMap<string, ReadonlyArray<import("vscode-languageserver-types").Diagnostic>> {
+		const result = new Map<
+			string,
+			ReadonlyArray<import("vscode-languageserver-types").Diagnostic>
+		>();
+		const resolvedFile =
+			file === undefined
+				? undefined
+				: resolve(this.cwd, file.startsWith("@") ? file.slice(1) : file);
+		for (const client of this.clients.values()) {
+			for (const [diagnosticFile, diagnostics] of client.diagnostics.entries()) {
+				if (resolvedFile !== undefined && diagnosticFile !== resolvedFile) continue;
+				result.set(diagnosticFile, [...(result.get(diagnosticFile) ?? []), ...diagnostics]);
+			}
+		}
+		return result;
+	}
+
+	private restartEffect(serverId?: string): Effect.Effect<void, LspError> {
+		return Effect.suspend(() => {
+			const keys = [...this.clients.entries()]
+				.filter(([, client]) => serverId === undefined || client.serverId === serverId)
+				.map(([key]) => key);
+
+			return Effect.forEach(
+				keys,
+				(key) => {
+					const client = this.clients.get(key);
+					this.clients.delete(key);
+					this.clientDefinitions.delete(key);
+					return client === undefined ? Effect.succeed(undefined) : client.shutdownEffect();
+				},
+				{ concurrency: "unbounded", discard: true },
+			).pipe(
+				Effect.map(() => {
+					if (keys.length > 0) this.notifyStatusChange();
+
+					for (const key of this.spawning.keys()) {
+						if (serverId === undefined || key.endsWith(`\u0000${serverId}`)) {
+							this.spawning.delete(key);
+						}
+					}
+
+					for (const key of this.broken.keys()) {
+						if (serverId === undefined || key.endsWith(`\u0000${serverId}`)) {
+							this.broken.delete(key);
+						}
+					}
+				}),
+			);
+		});
+	}
+
+	private shutdownEffect(): Effect.Effect<void, LspError> {
+		return Effect.suspend(() => {
+			if (this.shuttingDown) return Effect.succeed(undefined);
+			this.shuttingDown = true;
+			const clients = [...this.clients.values()];
+			this.clients.clear();
+			this.clientDefinitions.clear();
+			this.spawning.clear();
+			this.notifyStatusChange();
+			return Effect.forEach(clients, (client) => client.shutdownEffect(), {
+				concurrency: "unbounded",
+				discard: true,
+			});
+		});
+	}
+
+	private clientsForFileEffect(
+		filePath: string,
+		capability: LspCapability,
+		ctx: ExtensionContext,
+		options: { prompt: boolean; waitForDiagnostics?: boolean },
+	): Effect.Effect<ClientResolution, LspError, FileSystem.FileSystem> {
+		const runtime = (): LspRuntime => this;
+		return Effect.gen(function* () {
+			if (runtime().shuttingDown) return yield* Effect.fail(lspRuntimeShuttingDown());
+			const file = resolve(ctx.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath);
+			const matches = yield* runtime().matchingServersEffect(file, capability);
+			const clients: LocatedClient[] = [];
+			const unavailable: LspUnavailable[] = [];
+
+			for (const match of matches) {
+				const key = clientKey(match.root, match.definition.id);
+				const existing = runtime().clients.get(key);
+				if (existing !== undefined) {
+					if (isBrokenClient(existing)) {
+						const reason = `${match.definition.label} server is broken. Use /lsp-restart ${match.definition.id} to retry.`;
+						runtime().markBroken(key, reason);
+						unavailable.push({ serverId: match.definition.id, reason });
+						continue;
+					}
+
+					yield* runtime().openClientEffect(existing, file, options.waitForDiagnostics ?? false);
+					if (isBrokenClient(existing)) {
+						const reason = `${match.definition.label} server is broken. Use /lsp-restart ${match.definition.id} to retry.`;
+						runtime().markBroken(key, reason);
+						unavailable.push({ serverId: match.definition.id, reason });
+						continue;
+					}
+					clients.push({ client: existing, definition: match.definition });
+					continue;
+				}
+
+				const brokenReason = runtime().broken.get(key);
+				if (brokenReason !== undefined) {
+					unavailable.push({ serverId: match.definition.id, reason: brokenReason });
+					continue;
+				}
+
+				const inflight = runtime().spawning.get(key);
+				if (inflight !== undefined) {
+					const client = yield* Deferred.await(inflight);
+					if (runtime().shuttingDown) return yield* Effect.fail(lspRuntimeShuttingDown());
+					if (client === undefined) {
+						const reason =
+							runtime().broken.get(key) ??
+							`No ${match.definition.label} server binary found. ${match.definition.installHint}`;
+						unavailable.push({ serverId: match.definition.id, reason });
+						continue;
+					}
+					yield* runtime().openClientEffect(client, file, options.waitForDiagnostics ?? false);
+					clients.push({ client, definition: match.definition });
+					continue;
+				}
+
+				if (!options.prompt) continue;
+
+				const deferred = Deferred.makeUnsafe<LspClient | undefined, LspError>();
+				runtime().spawning.set(key, deferred);
+				const spawned = yield* runtime()
+					.spawnForMatchEffect(match, key, file, ctx, deferred)
+					.pipe(
+						Effect.ensuring(
+							Effect.sync(() => {
+								if (runtime().spawning.get(key) === deferred) runtime().spawning.delete(key);
+							}),
+						),
+					);
+				if (spawned === undefined) {
+					const reason =
+						runtime().broken.get(key) ??
+						`No ${match.definition.label} server binary found. ${match.definition.installHint}`;
+					unavailable.push({ serverId: match.definition.id, reason });
+					continue;
+				}
+				if (spawned.permissionDenied !== undefined) {
+					unavailable.push({
+						serverId: match.definition.id,
+						reason: `Spawn permission is ${spawned.permissionDenied}.`,
+					});
+					continue;
+				}
+				yield* runtime().openClientEffect(
+					spawned.client,
+					file,
+					options.waitForDiagnostics ?? false,
+				);
+				clients.push({ client: spawned.client, definition: match.definition });
+			}
+
+			return { clients, unavailable };
+		});
+	}
+
+	private touchRunningFileEffect(
+		filePath: string,
+	): Effect.Effect<void, LspError, FileSystem.FileSystem> {
+		return Effect.suspend(() => {
+			const file = resolve(this.cwd, filePath.startsWith("@") ? filePath.slice(1) : filePath);
+			return Effect.forEach(
+				[...this.clients.values()],
+				(client) => {
+					const key = clientKey(client.root, client.serverId);
+					const definition = this.clientDefinitions.get(key);
+					if (isBrokenClient(client)) {
+						this.markBroken(key, `${client.label} server is broken.`);
+						return Effect.succeed(undefined);
+					}
+					if (definition === undefined || !matchesExtension(definition, file)) {
+						return Effect.succeed(undefined);
+					}
+					return this.openClientEffect(client, file, false).pipe(
+						Effect.map(() => {
+							if (isBrokenClient(client)) this.markBroken(key, `${client.label} server is broken.`);
+						}),
+					);
+				},
+				{ concurrency: "unbounded", discard: true },
+			);
+		});
+	}
+
+	private matchingServersEffect(
+		file: string,
+		capability: LspCapability,
+	): Effect.Effect<
+		ReadonlyArray<{ definition: LspServerDefinition; root: string }>,
+		LspError,
+		FileSystem.FileSystem
+	> {
+		const runtime = (): LspRuntime => this;
+		return Effect.gen(function* () {
+			if (extname(file) === "") return [];
+			const matches: Array<{ definition: LspServerDefinition; root: string }> = [];
+			for (const definition of runtime().registry.values()) {
+				if (!definition.capabilities[capability]) continue;
+				if (!matchesExtension(definition, file)) continue;
+				const root = yield* findServerRoot(file, runtime().cwd, definition);
+				if (root === undefined) continue;
+				matches.push({ definition, root });
+			}
+			return matches;
+		});
+	}
+
+	private permissionForEffect(
+		definition: LspServerDefinition,
+		root: string,
+		ctx: ExtensionContext,
+	): Effect.Effect<LspPermission, LspError, FileSystem.FileSystem> {
+		const autoAuthorize = this.autoAuthorize;
+		return Effect.gen(function* () {
+			if (autoAuthorize) return "allow";
+
+			const repoRoot = yield* findRepositoryRoot(root);
+			const store = yield* LspPermissionStore.load();
+			const existing = store.get(repoRoot, definition.id);
+			if (existing !== undefined) return existing;
+
+			if (!ctx.hasUI) return "deny";
+
+			const approved = yield* Effect.tryPromise({
+				try: () =>
+					ctx.ui.confirm(
+						"Start LSP server?",
+						`Start ${definition.label} (${definition.id}) for ${repoRoot}? This preference will be stored globally for this repository path.`,
+					),
+				catch: (error) =>
+					LspRuntimeError.make({
+						reason: lspErrorReason(error, `failed to confirm ${definition.id} spawn`),
+					}),
+			});
+			const permission: LspPermission = approved ? "allow" : "deny";
+			yield* store.set(repoRoot, definition.id, permission);
+			return permission;
+		});
+	}
+
+	private markBroken(key: string, reason: string): void {
+		const previous = this.broken.get(key);
+		this.broken.set(key, reason);
+		if (previous !== reason) this.notifyStatusChange();
+	}
+
+	private notifyStatusChange(): void {
+		this.onStatusChange?.();
+	}
+
+	private spawnForMatchEffect(
+		match: { definition: LspServerDefinition; root: string },
+		key: string,
+		file: string,
+		ctx: ExtensionContext,
+		deferred: Deferred.Deferred<LspClient | undefined, LspError>,
+	): Effect.Effect<
+		| { readonly client: LspClient; readonly permissionDenied?: never }
+		| { readonly client?: never; readonly permissionDenied: LspPermission }
+		| undefined,
+		LspError,
+		FileSystem.FileSystem
+	> {
+		const runtime = (): LspRuntime => this;
+		return Effect.gen(function* () {
+			const permission = yield* runtime().permissionForEffect(match.definition, match.root, ctx);
+			if (runtime().shuttingDown) return yield* Effect.fail(lspRuntimeShuttingDown());
+			if (permission !== "allow") {
+				yield* Deferred.succeed(deferred, undefined);
+				return { permissionDenied: permission };
+			}
+
+			const client = yield* runtime().spawnClientEffect(match.definition, match.root, file);
+			if (runtime().shuttingDown) return yield* Effect.fail(lspRuntimeShuttingDown());
+			yield* Deferred.succeed(deferred, client);
+			return client === undefined ? undefined : { client };
+		}).pipe(
+			Effect.catch((error) =>
+				Deferred.fail(deferred, error).pipe(Effect.flatMap(() => Effect.fail(error))),
+			),
+		);
+	}
+
+	private openClientEffect(
+		client: LspClient,
+		file: string,
+		waitForDiagnostics: boolean,
+	): Effect.Effect<void, LspError, FileSystem.FileSystem> {
+		return client
+			.openEffect(file, waitForDiagnostics)
+			.pipe(Effect.catch(() => Effect.succeed(undefined)));
+	}
+
+	private spawnClientEffect(
+		definition: LspServerDefinition,
+		root: string,
+		file: string,
+	): Effect.Effect<LspClient | undefined, LspError, FileSystem.FileSystem> {
+		const runtime = (): LspRuntime => this;
+		return Effect.gen(function* () {
+			const key = clientKey(root, definition.id);
+			const handle = yield* spawnServer(definition, root, runtime().cwd).pipe(
+				Effect.catch((error) => {
+					const reason = lspErrorReason(error, `Failed to start ${definition.id}`);
+					runtime().markBroken(key, `${reason} (${file})`);
+					return Effect.succeed(undefined);
+				}),
+			);
+			if (handle === undefined) return undefined;
+
+			const client = yield* LspClient.createEffect(handle).pipe(
+				Effect.catch((error) => {
+					if (!handle.process.killed) handle.process.kill("SIGTERM");
+					const reason = lspErrorReason(error, `Failed to start ${definition.id}`);
+					runtime().markBroken(key, `${reason} (${file})`);
+					return Effect.succeed(undefined);
+				}),
+			);
+			if (client === undefined) return undefined;
+			if (runtime().shuttingDown) {
+				yield* client.shutdownEffect().pipe(Effect.catch(() => Effect.succeed(undefined)));
+				return undefined;
+			}
+			runtime().clients.set(key, client);
+			runtime().clientDefinitions.set(key, definition);
+			runtime().notifyStatusChange();
+			return client;
+		});
+	}
+}

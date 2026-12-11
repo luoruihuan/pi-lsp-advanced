@@ -1,0 +1,59 @@
+{
+  "name": "pi-lsp-advanced",
+  "version": "1.0.0",
+  "description": "Lazy-loaded Language Server Protocol tools for Pi: definitions, references, hover, symbols, call hierarchy, diagnostics, rename, formatting, code actions and organize imports across 18+ languages.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Ron Luo <luoruihuan2015@gmail.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/luoruihuan/pi-lsp-advanced.git"
+  },
+  "homepage": "https://github.com/luoruihuan/pi-lsp-advanced#readme",
+  "bugs": {
+    "url": "https://github.com/luoruihuan/pi-lsp-advanced/issues"
+  },
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "pi-extension",
+    "lsp",
+    "language-server",
+    "code-intelligence",
+    "diagnostics",
+    "rename",
+    "refactor"
+  ],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "bench": "sh scripts/bench.sh",
+    "prepublishOnly": "npm run check && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "dependencies": {
+    "@effect/platform-node": "^4.1.7",
+    "effect": "^4.1.7",
+    "vscode-jsonrpc": "^9.0.1",
+    "vscode-languageserver-types": "^3.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

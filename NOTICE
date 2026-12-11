@@ -1,0 +1,14 @@
+# Third-party notices
+
+This project contains code adapted from the following MIT-licensed projects.
+
+## opencode
+
+- Project: opencode (https://github.com/anomalyco/opencode)
+- License: MIT
+- Copyright: the opencode authors
+
+The LSP client, server registry, root detection, and JSON-RPC handling in this
+repository are adapted from opencode's LSP implementation. The adaptation keeps
+the architecture but runs as a Pi extension and does not import opencode at
+runtime.
