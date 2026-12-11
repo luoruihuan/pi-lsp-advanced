@@ -99,6 +99,7 @@ Optional file at `~/.pi/agent/lsp.json`:
 npm install
 npm run check      # tsc --noEmit
 npm test           # unit tests (node:test)
+npm run verify     # tool registers lazily; engine loads on first call
 npm run smoke      # end-to-end: spawns typescript-language-server on a temp project
 npm run bench      # Pi startup benchmark
 ```

@@ -43,7 +43,8 @@
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "bench": "sh scripts/bench.sh",
     "prepublishOnly": "npm run check && npm test",
-    "smoke": "tsx scripts/smoke.ts"
+    "smoke": "tsx scripts/smoke.ts",
+    "verify": "tsx scripts/verify-lazy.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
